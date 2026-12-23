@@ -95,7 +95,7 @@ test("processEsewaEvent marks Succeeded and confirms the order when eSewa's own 
   assert.equal(confirmedOrderId, "o2");
 });
 
-test("processEsewaEvent marks Failed and does NOT confirm the order when eSewa says anything but COMPLETE", async () => {
+test("processEsewaEvent marks Failed and does NOT confirm the order when eSewa reports it canceled", async () => {
   const client = createFakePaymentClient({ transactionUuid: "tx3", status: "Initiated", orderId: "o3", productCode: "EPAYTEST", amount: 1000 });
   const confirmOrder = async () => { throw new Error("must not confirm a failed payment"); };
   const checkStatus = async () => ({ status: "CANCELED" });
@@ -252,4 +252,31 @@ test("confirmOrderCore leaves a sold-out order Pending when no payment asked for
   assert.equal(confirmedOrders.length, 0);
   assert.match(errors[0], /not enough stock/i);
   assert.deepEqual(orderStatuses(db), ["Pending"]);
+});
+
+test("a non-final or unknown eSewa status leaves the payment open, and a later COMPLETE settles it", async () => {
+  for (const status of ["PENDING", "AMBIGUOUS", "PARTIAL_REFUND", "SOMETHING_NEW", null]) {
+    const db = createFakeShop({ p1: 5 });
+
+    await settle(db, status);
+    const repeated = await settle(db, status);
+    assert.equal(repeated.payment.status, "Initiated", `${status}`);
+    assert.equal(db.state.events.length, 0, `${status}`);
+    assert.deepEqual(orderStatuses(db), ["Pending"], `${status}`);
+
+    await settle(db);
+    assert.equal(db.state.payment.status, "Succeeded", `${status}`);
+    assert.deepEqual(orderStatuses(db), ["Confirmed"], `${status}`);
+  }
+});
+
+test("each final eSewa failure status fails the payment", async () => {
+  for (const status of ["CANCELED", "NOT_FOUND", "FULL_REFUND"]) {
+    const db = createFakeShop({ p1: 5 });
+
+    await settle(db, status);
+
+    assert.equal(db.state.payment.status, "Failed", status);
+    assert.deepEqual(db.state.stock, { p1: 5 }, status);
+  }
 });

@@ -148,6 +148,11 @@ export const checkout = async (req, res) => {
   }
 };
 
+// Status check answers after which the transaction cannot complete, going by
+// https://developer.esewa.com.np/pages/Epay ("Status Check"). Anything else that is not
+// COMPLETE (PENDING, AMBIGUOUS, an outage body, a new value) leaves the payment open.
+const FINAL_FAILURE_STATUSES = ["CANCELED", "NOT_FOUND", "FULL_REFUND"];
+
 // Shared by the success/failure redirect handlers and safe to call more than once for the same
 // transaction: dedupes on a per-status gatewayEventId, so a redelivered/duplicate redirect is a
 // no-op rather than a second charge confirmation.
@@ -171,6 +176,11 @@ export const processEsewaEvent = async (
     totalAmount: payment.amount,
     transactionUuid,
   });
+
+  if (statusResult.status !== "COMPLETE" && !FINAL_FAILURE_STATUSES.includes(statusResult.status)) {
+    // Nothing is written, so no gatewayEventId can get in the way of a later result.
+    return { ok: true, payment };
+  }
 
   const newStatus = statusResult.status === "COMPLETE" ? "Succeeded" : "Failed";
   const gatewayEventId = `${transactionUuid}:${statusResult.status}`;
