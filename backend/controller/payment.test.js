@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { confirmOrderCore } from "./order.js";
 import { computeCheckoutAmount, processEsewaEvent } from "./payment.js";
 
 // ─── computeCheckoutAmount ─────────────────────────────────────────────────────
@@ -140,14 +141,89 @@ test("processEsewaEvent treats a redelivered/duplicate gateway callback as alrea
   assert.equal(confirmCalls, 1);
 });
 
-test("processEsewaEvent leaves payment retryable when order confirmation fails", async () => {
-  const client = createFakePaymentClient({ transactionUuid: "tx5", status: "Initiated", orderId: "o5", productCode: "EPAYTEST", amount: 1000 });
-  const confirmOrder = async () => { throw new Error("stock transaction failed"); };
+// Runs the real confirmOrderCore. $transaction rolls back on throw, as Postgres does.
+const createFakeShop = (stock) => {
+  const state = {
+    stock: { ...stock },
+    orders: Object.keys(stock).map((productId, i) => ({
+      id: `o${i + 1}`, productId, quantity: 1, status: "Pending", orderGroupId: "g1", email: "buyer@example.test",
+    })),
+    payment: { transactionUuid: "tx", status: "Initiated", orderId: "o1", productCode: "EPAYTEST", amount: 1000 },
+    events: [],
+  };
+  const matches = (row, where) => Object.entries(where).every(([key, value]) =>
+    value?.in ? value.in.includes(row[key]) : row[key] === value);
+  const withProduct = (row) => (row ? { ...row, product: { id: row.productId } } : null);
+  const db = {
+    state,
+    failingProduct: null,
+    order: {
+      findUnique: async ({ where }) => withProduct(state.orders.find((o) => matches(o, where))),
+      findMany: async ({ where }) => state.orders.filter((o) => matches(o, where)).map(withProduct),
+      updateMany: async ({ where, data }) => {
+        const rows = state.orders.filter((o) => matches(o, where));
+        rows.forEach((o) => Object.assign(o, data));
+        return { count: rows.length };
+      },
+      update: async ({ where, data }) => withProduct(Object.assign(state.orders.find((o) => matches(o, where)), data)),
+    },
+    product: {
+      findUnique: async ({ where }) => ({ id: where.id, quantity: state.stock[where.id], colorVariants: [], storageVariants: [] }),
+      updateMany: async ({ where, data }) => {
+        if (where.id === db.failingProduct) throw new Error("database error");
+        if (state.stock[where.id] < where.quantity.gte) return { count: 0 };
+        state.stock[where.id] += data.quantity.increment;
+        return { count: 1 };
+      },
+    },
+    revenue: { findFirst: async () => null },
+    cart: { findFirst: async () => null },
+    payment: {
+      findUnique: async () => ({ ...state.payment }),
+      update: async ({ data }) => Object.assign(state.payment, data),
+    },
+    paymentEvent: {
+      create: async ({ data }) => {
+        if (state.events.some((e) => e.gatewayEventId === data.gatewayEventId)) {
+          throw Object.assign(new Error("duplicate gateway event"), { code: "P2002" });
+        }
+        state.events.push(data);
+        return data;
+      },
+    },
+    $transaction: async (fn) => {
+      const before = structuredClone(state);
+      try {
+        return await fn(db);
+      } catch (error) {
+        Object.assign(state, before);
+        throw error;
+      }
+    },
+  };
+  return db;
+};
 
-  await assert.rejects(
-    processEsewaEvent("tx5", {}, { client, checkStatus: async () => ({ status: "COMPLETE" }), confirmOrder }),
-    /stock transaction failed/
-  );
-  assert.equal(client.state.payment.status, "Initiated");
-  assert.equal(client.state.events.length, 0);
+const settle = (db, status = "COMPLETE") => processEsewaEvent("tx", {}, {
+  client: db,
+  checkStatus: async () => ({ status }),
+  confirmOrder: (orderId) => confirmOrderCore(orderId, db),
+});
+const orderStatuses = (db) => db.state.orders.map((o) => o.status);
+
+test("a database error while confirming leaves the payment open and every order Pending, so the same result settles it later", async () => {
+  const db = createFakeShop({ p1: 5, p2: 5 });
+  db.failingProduct = "p2";
+
+  await assert.rejects(settle(db), /database error/);
+  assert.equal(db.state.payment.status, "Initiated");
+  assert.equal(db.state.events.length, 0);
+  assert.deepEqual(orderStatuses(db), ["Pending", "Pending"]);
+  assert.deepEqual(db.state.stock, { p1: 5, p2: 5 });
+
+  db.failingProduct = null;
+  await settle(db);
+  assert.equal(db.state.payment.status, "Succeeded");
+  assert.deepEqual(orderStatuses(db), ["Confirmed", "Confirmed"]);
+  assert.deepEqual(db.state.stock, { p1: 4, p2: 4 });
 });
