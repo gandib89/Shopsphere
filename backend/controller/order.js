@@ -428,7 +428,14 @@ export const getOrderDetails = async (req, res) => {
       return res.status(403).json({ message: "Not authorized to view this order" });
     }
 
-    res.status(200).json(withNestedOrderShape(order));
+    // A paid order cancelled because stock ran out: the result page says a refund is due.
+    const soldOut = ["Cancelled", "Refund Released"].includes(order.status) && Boolean(
+      await prisma.paymentEvent.findFirst({
+        where: { aggregateId: order.id, eventType: "charge_succeeded", payload: { path: ["soldOut"], equals: true } },
+      })
+    );
+
+    res.status(200).json({ ...withNestedOrderShape(order), soldOut });
   } catch (error) {
     console.error("Error fetching order details:", error);
     res.status(500).json({ message: "Server error while fetching order details" });
@@ -1446,9 +1453,11 @@ export const sendOrderConfirmationEmail = async (req, res) => {
 // user-facing route below (after an auth + payment check) and from the eSewa webhook once a
 // PaymentEvent has verified the charge actually succeeded.
 // If order has orderGroupId, confirms all orders in the group. Returns alreadyConfirmed:true
-// as a no-op if the order isn't Pending anymore (safe to call more than once).
-export const confirmOrderCore = async (orderId) => {
-  const primaryOrder = await prisma.order.findUnique({ where: { id: orderId }, include: { product: true } });
+// as a no-op if the order isn't Pending anymore (safe to call more than once). All or nothing:
+// if any item is short of stock, no order changes and soldOutOrderIds lists the group, because
+// one payment covers the group and can only be refunded in full.
+export const confirmOrderCore = async (orderId, client = prisma) => {
+  const primaryOrder = await client.order.findUnique({ where: { id: orderId }, include: { product: true } });
   if (!primaryOrder) {
     const err = new Error("Order not found");
     err.statusCode = 404;
@@ -1461,7 +1470,7 @@ export const confirmOrderCore = async (orderId) => {
 
   // Get all orders in the group (or just this one if no group)
   const ordersToConfirm = primaryOrder.orderGroupId
-      ? await prisma.order.findMany({ where: { orderGroupId: primaryOrder.orderGroupId }, include: { product: true } })
+      ? await client.order.findMany({ where: { orderGroupId: primaryOrder.orderGroupId }, include: { product: true } })
       : [primaryOrder];
 
     console.log(`Confirming ${ordersToConfirm.length} order(s) in group ${primaryOrder.orderGroupId || 'N/A'}`);
@@ -1469,58 +1478,59 @@ export const confirmOrderCore = async (orderId) => {
     const confirmedOrders = [];
     const errors = [];
 
-    // Process each order
-    for (const order of ordersToConfirm) {
-      try {
-        const { quantity } = order;
-        const productId = order.product.id;
-        const orderId = order.id;
+    // One transaction for the whole group: any failure rolls every order back to Pending. A
+    // database error reaches the caller, so the same verified payment can settle it later.
+    // Orders are taken in product order so two groups sharing products cannot deadlock.
+    let soldOut;
+    const settled = await client.$transaction(async (tx) => {
+      const rows = [];
+      for (const order of [...ordersToConfirm].sort((a, b) => a.productId.localeCompare(b.productId))) {
+        const { id, quantity, variantColor, variantStorage } = order;
 
-        // Extract selected variants
-        const selectedColor = order.variantColor;
-        const selectedStorage = order.variantStorage;
-        const confirmedAt = order.confirmedAt || new Date();
-
-        // Stock deduction, order status flip, and revenue update happen atomically —
-        // a failure partway through must not leave stock deducted but the order still Pending.
-        const { updatedProduct, updatedOrder, skipped = false } = await prisma.$transaction(async (tx) => {
-          // Atomically claim the pending order before touching stock. Concurrent payment
-          // callbacks may both reach this function, but only one can change Pending to the
-          // transient Confirming state; the loser becomes a no-op after the winner commits.
-          const claim = await tx.order.updateMany({
-            where: { id: orderId, status: "Pending" },
-            data: { status: "Confirming" },
-          });
-          if (claim.count === 0) return { updatedProduct: null, updatedOrder: null, skipped: true };
-
-          const product = await adjustStock(productId, quantity, selectedColor, selectedStorage, -1, tx);
-          if (!product) return { updatedProduct: null, updatedOrder: null, skipped: false };
-
-          const orderRow = await tx.order.update({
-            where: { id: orderId },
-            data: { status: 'Confirmed', confirmedAt },
-            include: { product: true },
-          });
-
-          await updateFirstRevenueByOrder(orderId, { status: "Completed" }, tx);
-
-          return { updatedProduct: product, updatedOrder: orderRow, skipped: false };
+        // Atomically claim the pending order before touching stock. Concurrent payment
+        // callbacks may both reach this function, but only one can change Pending to the
+        // transient Confirming state; the loser becomes a no-op after the winner commits.
+        const claim = await tx.order.updateMany({
+          where: { id, status: "Pending" },
+          data: { status: "Confirming" },
         });
+        if (claim.count === 0) continue;
 
-        if (skipped) continue;
+        const updatedProduct = await adjustStock(order.product.id, quantity, variantColor, variantStorage, -1, tx);
         if (!updatedProduct) {
-          errors.push(`Product not found for order ${order.id}`);
-          continue;
+          soldOut = new Error(`Not enough stock for ${order.product.name}`);
+          throw soldOut;
         }
 
-        console.log(`✅ Stock deducted: ${quantity} units for order ${order.id}`);
+        const updatedOrder = await tx.order.update({
+          where: { id },
+          data: { status: 'Confirmed', confirmedAt: order.confirmedAt || new Date() },
+          include: { product: true },
+        });
+        await updateFirstRevenueByOrder(id, { status: "Completed" }, tx);
+        rows.push({ updatedOrder, updatedProduct });
+      }
+      return rows;
+    }, { timeout: 30_000 }).catch((error) => {
+      if (error !== soldOut) throw error;
+      return null;
+    });
+    if (!settled) {
+      return {
+        primaryOrder, confirmedOrders, errors: [soldOut.message], alreadyConfirmed: false,
+        soldOutOrderIds: ordersToConfirm.map((order) => order.id),
+      };
+    }
+
+    for (const { updatedOrder, updatedProduct } of settled) {
+        console.log(`✅ Stock deducted: ${updatedOrder.quantity} units for order ${updatedOrder.id}`);
         confirmedOrders.push(updatedOrder);
 
         // Check for low stock and send alert to seller
         if (updatedProduct.quantity < 5) {
           try {
             const seller = updatedProduct.sellerId
-              ? await prisma.user.findUnique({ where: { id: updatedProduct.sellerId } })
+              ? await client.user.findUnique({ where: { id: updatedProduct.sellerId } })
               : null;
             if (seller) {
               const subject = `⚠️ Low Stock Alert - ${updatedProduct.name}`;
@@ -1537,7 +1547,7 @@ export const confirmOrderCore = async (orderId) => {
               `, { accentColor: '#f59e0b', icon: '⚠️' });
               sendEmail(seller.email, subject, text, html);
               // In-app notification for seller
-              await prisma.notification.create({
+              await client.notification.create({
                 data: {
                   id: generateId(),
                   userId: seller.id,
@@ -1554,10 +1564,6 @@ export const confirmOrderCore = async (orderId) => {
             console.error("Error sending low stock alert:", alertError);
           }
         }
-      } catch (orderError) {
-        console.error(`Error confirming order ${order.id}:`, orderError);
-        errors.push(`Failed to confirm order ${order.id}`);
-      }
     }
 
     // Send consolidated confirmation email to customer
@@ -1635,10 +1641,10 @@ export const confirmOrderCore = async (orderId) => {
     // Clear the user's cart after successful order confirmation
     try {
       const userEmail = primaryOrder.email;
-      const cart = await prisma.cart.findFirst({ where: { email: userEmail }, include: { items: true } });
+      const cart = await client.cart.findFirst({ where: { email: userEmail }, include: { items: true } });
       if (cart && cart.items.length > 0) {
-        await prisma.cartItem.deleteMany({ where: { cartId: cart.id } });
-        await prisma.cart.update({ where: { id: cart.id }, data: { totalPrice: 0, updatedAt: new Date() } });
+        await client.cartItem.deleteMany({ where: { cartId: cart.id } });
+        await client.cart.update({ where: { id: cart.id }, data: { totalPrice: 0, updatedAt: new Date() } });
         console.log(`✅ Cart cleared for user: ${userEmail}`);
       }
     } catch (cartError) {

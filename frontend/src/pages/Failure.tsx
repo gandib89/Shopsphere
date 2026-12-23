@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, Navigate, useParams } from 'react-router-dom';
 import { AlertTriangle, CheckCircle2, RefreshCw, XCircle } from 'lucide-react';
 import NavBar from '../components/NavBar';
 import { Button } from '../components/ui/Button';
@@ -14,6 +14,7 @@ interface PaymentOrder {
   totalPrice: number;
   product: { name: string };
   payments?: PaymentRecord[];
+  soldOut?: boolean;
 }
 
 type ResultFrameProps = {
@@ -115,6 +116,9 @@ export default function Failure() {
       </div>
     </div>}
   </>;
+
+  // Paid but sold out is explained on the result page, whichever address the buyer arrived at.
+  if (order?.soldOut) return <Navigate to={`/success/${orderId}`} replace />;
 
   return <>
     <NavBar />

@@ -148,6 +148,11 @@ export const checkout = async (req, res) => {
   }
 };
 
+// Status check answers after which the transaction cannot complete, going by
+// https://developer.esewa.com.np/pages/Epay ("Status Check"). Anything else that is not
+// COMPLETE (PENDING, AMBIGUOUS, an outage body, a new value) leaves the payment open.
+const FINAL_FAILURE_STATUSES = ["CANCELED", "NOT_FOUND", "FULL_REFUND"];
+
 // Shared by the success/failure redirect handlers and safe to call more than once for the same
 // transaction: dedupes on a per-status gatewayEventId, so a redelivered/duplicate redirect is a
 // no-op rather than a second charge confirmation.
@@ -172,24 +177,37 @@ export const processEsewaEvent = async (
     transactionUuid,
   });
 
+  if (statusResult.status !== "COMPLETE" && !FINAL_FAILURE_STATUSES.includes(statusResult.status)) {
+    // Nothing is written, so no gatewayEventId can get in the way of a later result.
+    return { ok: true, payment };
+  }
+
   const newStatus = statusResult.status === "COMPLETE" ? "Succeeded" : "Failed";
   const gatewayEventId = `${transactionUuid}:${statusResult.status}`;
 
   // Do not publish a Succeeded payment until the order/stock transaction has committed.
   // If confirmation fails, the payment stays Initiated so a later verified callback can
   // retry instead of leaving a permanently paid-but-pending order.
-  if (newStatus === "Succeeded") {
-    await confirmOrder(payment.orderId);
-  }
+  const confirmation = newStatus === "Succeeded" ? await confirmOrder(payment.orderId) : null;
 
   try {
     await client.$transaction(async (tx) => {
+      // Money taken but nothing to ship: cancel in the same transaction that records the
+      // payment, which is where the admin's refund flow starts. No stock was taken.
+      let soldOut = false;
+      if (confirmation?.soldOutOrderIds) {
+        const cancelled = await tx.order.updateMany({
+          where: { id: { in: confirmation.soldOutOrderIds }, status: "Pending" },
+          data: { status: "Cancelled", cancelledAt: new Date() },
+        });
+        soldOut = cancelled.count > 0;
+      }
       await tx.paymentEvent.create({
         data: {
           id: generateId(),
           aggregateId: payment.orderId,
           eventType: newStatus === "Succeeded" ? "charge_succeeded" : "charge_failed",
-          payload: { transactionUuid, source: source || "callback", gatewayResponse: statusResult },
+          payload: { transactionUuid, source: source || "callback", gatewayResponse: statusResult, soldOut },
           gatewayEventId,
         },
       });
