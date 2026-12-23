@@ -37,7 +37,7 @@ export const step = (action: string, _from: V, to: V) => {
     case "CbRead": return "eSewa redirects you back";
     case "CbCheck": return "ShopSphere asks eSewa for the status";
     case "CbConfirmStart": return "ShopSphere starts confirming";
-    case "CbConfirmOne": return "ShopSphere confirms an item";
+    case "CbConfirm": return "ShopSphere confirms the items";
     case "CbMark": return "ShopSphere records the eSewa result";
     default: return null;
   }

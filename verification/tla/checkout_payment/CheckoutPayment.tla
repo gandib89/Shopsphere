@@ -11,14 +11,13 @@
 \* orderGroupId; checkout is called with the first one, "o1"), each holding the
 \* last unit of its product. eSewa itself is modelled only as the status that
 \* checkTransactionStatus() would return.
-EXTENDS Naturals, FiniteSets, Sequences
+EXTENDS Naturals, FiniteSets
 
 CONSTANTS MaxPay,     \* checkout intents the customer may create (retries after a failure)
           Deliveries  \* times each eSewa redirect may reach the success/failure handler
 
 Orders     == {"o1", "o2"}
 Primary    == "o1"
-GroupOrder == <<"o1", "o2">>   \* ordersToConfirm: read once, confirmed one transaction each
 Pays       == 1..MaxPay
 Callbacks  == Pays \X (1..Deliveries)
 
@@ -32,9 +31,9 @@ VARIABLES status,  \* orders.status
           events,  \* gatewayEventIds recorded in payment_events (unique)
           pc,      \* where each redirect handler is in processEsewaEvent
           seen,    \* the status that handler got back from checkTransactionStatus
-          idx      \* which group order confirmOrderCore's loop is on
+          soldOut  \* that handler's confirmOrderCore found an item short of stock
 
-vars == <<status, stock, held, sold, nPay, pay, gw, events, pc, seen, idx>>
+vars == <<status, stock, held, sold, nPay, pay, gw, events, pc, seen, soldOut>>
 
 GwStatus == {"none", "PENDING", "COMPLETE", "CANCELED"}
 
@@ -47,9 +46,9 @@ TypeOK ==
   /\ pay \in [Pays -> {"none", "Initiated", "Succeeded", "Failed"}]
   /\ gw \in [Pays -> GwStatus]
   /\ events \subseteq (Pays \X GwStatus)
-  /\ pc \in [Callbacks -> {"idle", "check", "confirm", "loop", "mark", "done"}]
+  /\ pc \in [Callbacks -> {"idle", "check", "confirm", "group", "mark", "done"}]
   /\ seen \in [Callbacks -> GwStatus]
-  /\ idx \in [Callbacks -> 1..Len(GroupOrder)]
+  /\ soldOut \in [Callbacks -> BOOLEAN]
 
 Init ==
   /\ status = [o \in Orders |-> "Pending"]
@@ -62,7 +61,7 @@ Init ==
   /\ events = {}
   /\ pc = [c \in Callbacks |-> "idle"]
   /\ seen = [c \in Callbacks |-> "none"]
-  /\ idx = [c \in Callbacks |-> 1]
+  /\ soldOut = [c \in Callbacks |-> FALSE]
 
 \* checkout(): one withIdempotency transaction. The order must be Pending; an
 \* existing Initiated intent is reused without a write (and the partial unique
@@ -73,7 +72,7 @@ Checkout ==
   /\ nPay < MaxPay
   /\ nPay' = nPay + 1
   /\ pay' = [pay EXCEPT ![nPay + 1] = "Initiated"]
-  /\ UNCHANGED <<status, stock, held, sold, gw, events, pc, seen, idx>>
+  /\ UNCHANGED <<status, stock, held, sold, gw, events, pc, seen, soldOut>>
 
 \* The customer submits the signed form at eSewa. eSewa reports PENDING until
 \* it settles (assumption: the status API can lag the redirect).
@@ -81,12 +80,12 @@ CustomerPays(p) ==
   /\ pay[p] # "none"
   /\ gw[p] = "none"
   /\ gw' = [gw EXCEPT ![p] = "PENDING"]
-  /\ UNCHANGED <<status, stock, held, sold, nPay, pay, events, pc, seen, idx>>
+  /\ UNCHANGED <<status, stock, held, sold, nPay, pay, events, pc, seen, soldOut>>
 
 GatewaySettles(p) ==
   /\ gw[p] = "PENDING"
   /\ \E r \in {"COMPLETE", "CANCELED"} : gw' = [gw EXCEPT ![p] = r]
-  /\ UNCHANGED <<status, stock, held, sold, nPay, pay, events, pc, seen, idx>>
+  /\ UNCHANGED <<status, stock, held, sold, nPay, pay, events, pc, seen, soldOut>>
 
 \* Another customer buys the last unit while this order is still unpaid.
 OtherBuyerTakesStock(o) ==
@@ -94,7 +93,7 @@ OtherBuyerTakesStock(o) ==
   /\ stock[o] = 1
   /\ stock' = [stock EXCEPT ![o] = 0]
   /\ sold' = [sold EXCEPT ![o] = 1]
-  /\ UNCHANGED <<status, held, nPay, pay, gw, events, pc, seen, idx>>
+  /\ UNCHANGED <<status, held, nPay, pay, gw, events, pc, seen, soldOut>>
 
 \* cancelOrderCore(): atomic status-conditional claim; stock comes back only
 \* from Confirmed.
@@ -105,7 +104,7 @@ Cancel(o) ==
        THEN /\ stock' = [stock EXCEPT ![o] = @ + 1]
             /\ held' = [held EXCEPT ![o] = @ - 1]
        ELSE UNCHANGED <<stock, held>>
-  /\ UNCHANGED <<sold, nPay, pay, gw, events, pc, seen, idx>>
+  /\ UNCHANGED <<sold, nPay, pay, gw, events, pc, seen, soldOut>>
 
 \* processEsewaEvent(), step 1: payment.findUnique. A non-Initiated payment is
 \* "alreadyProcessed". A redirect exists once the customer has been to eSewa.
@@ -113,56 +112,57 @@ CbRead(c) ==
   /\ pc[c] = "idle"
   /\ gw[c[1]] # "none"
   /\ pc' = [pc EXCEPT ![c] = IF pay[c[1]] = "Initiated" THEN "check" ELSE "done"]
-  /\ UNCHANGED <<status, stock, held, sold, nPay, pay, gw, events, seen, idx>>
+  /\ UNCHANGED <<status, stock, held, sold, nPay, pay, gw, events, seen, soldOut>>
 
-\* Step 2: checkTransactionStatus(). Only COMPLETE leads to confirmOrderCore.
+\* Step 2: checkTransactionStatus(). Only COMPLETE leads to confirmOrderCore;
+\* PENDING is not final, so the handler returns without writing anything.
 CbCheck(c) ==
   /\ pc[c] = "check"
   /\ seen' = [seen EXCEPT ![c] = gw[c[1]]]
-  /\ pc' = [pc EXCEPT ![c] = IF gw[c[1]] = "COMPLETE" THEN "confirm" ELSE "mark"]
-  /\ UNCHANGED <<status, stock, held, sold, nPay, pay, gw, events, idx>>
+  /\ pc' = [pc EXCEPT ![c] = CASE gw[c[1]] = "COMPLETE" -> "confirm"
+                              [] gw[c[1]] = "CANCELED" -> "mark"
+                              [] OTHER -> "done"]
+  /\ UNCHANGED <<status, stock, held, sold, nPay, pay, gw, events, soldOut>>
 
 \* confirmOrderCore(payment.orderId): primary not Pending => alreadyConfirmed no-op.
 CbConfirmStart(c) ==
   /\ pc[c] = "confirm"
-  /\ pc' = [pc EXCEPT ![c] = IF status[Primary] = "Pending" THEN "loop" ELSE "mark"]
-  /\ idx' = [idx EXCEPT ![c] = 1]
-  /\ UNCHANGED <<status, stock, held, sold, nPay, pay, gw, events, seen>>
+  /\ pc' = [pc EXCEPT ![c] = IF status[Primary] = "Pending" THEN "group" ELSE "mark"]
+  /\ UNCHANGED <<status, stock, held, sold, nPay, pay, gw, events, seen, soldOut>>
 
-\* One prisma.$transaction per group order: claim Pending -> Confirming, then
-\* adjustStock(-1). When adjustStock returns null (no stock) the callback
-\* returns normally, so the transaction COMMITS the Confirming claim.
-CbConfirmOne(c) ==
-  LET o == GroupOrder[idx[c]] IN
-  /\ pc[c] = "loop"
-  /\ IF status[o] # "Pending"
-       THEN UNCHANGED <<status, stock, held>>
-       ELSE IF stock[o] >= 1
-              THEN /\ status' = [status EXCEPT ![o] = "Confirmed"]
-                   /\ stock' = [stock EXCEPT ![o] = @ - 1]
-                   /\ held' = [held EXCEPT ![o] = @ + 1]
-              ELSE /\ status' = [status EXCEPT ![o] = "Confirming"]
-                   /\ UNCHANGED <<stock, held>>
-  /\ IF idx[c] = Len(GroupOrder)
-       THEN /\ pc' = [pc EXCEPT ![c] = "mark"]
-            /\ UNCHANGED idx
-       ELSE /\ idx' = [idx EXCEPT ![c] = @ + 1]
-            /\ UNCHANGED pc
-  /\ UNCHANGED <<sold, nPay, pay, gw, events, seen>>
+\* One prisma.$transaction for the whole group: claim Pending -> Confirming and
+\* adjustStock(-1) for each. If any item is short the transaction rolls back,
+\* so no order or stock changes and the callback carries "sold out" to CbMark.
+CbConfirm(c) ==
+  LET claimed == {o \in Orders : status[o] = "Pending"}
+      short   == \E o \in claimed : stock[o] = 0
+  IN /\ pc[c] = "group"
+     /\ IF short
+          THEN UNCHANGED <<status, stock, held>>
+          ELSE /\ status' = [o \in Orders |-> IF o \in claimed THEN "Confirmed" ELSE status[o]]
+               /\ stock' = [o \in Orders |-> IF o \in claimed THEN stock[o] - 1 ELSE stock[o]]
+               /\ held' = [o \in Orders |-> IF o \in claimed THEN held[o] + 1 ELSE held[o]]
+     /\ soldOut' = [soldOut EXCEPT ![c] = short]
+     /\ pc' = [pc EXCEPT ![c] = "mark"]
+     /\ UNCHANGED <<sold, nPay, pay, gw, events, seen, soldOut>>
 
-\* Final transaction: insert payment_events with gatewayEventId
-\* "<uuid>:<status>" (unique; a duplicate is P2002 => no-op), then an
-\* UNCONDITIONAL payment.update to Succeeded or Failed.
+\* Final transaction: cancel the Pending orders of a sold-out group, insert
+\* payment_events with gatewayEventId "<uuid>:<status>" (unique; a duplicate is
+\* P2002 => the whole transaction rolls back), then update the payment to
+\* Succeeded or Failed.
 CbMark(c) ==
   LET p  == c[1]
       ev == <<p, seen[c]>>
   IN /\ pc[c] = "mark"
      /\ pc' = [pc EXCEPT ![c] = "done"]
      /\ IF ev \in events
-          THEN UNCHANGED <<events, pay>>
-          ELSE /\ events' = events \cup {ev}
+          THEN UNCHANGED <<status, events, pay>>
+          ELSE /\ status' = IF soldOut[c]
+                             THEN [o \in Orders |-> IF status[o] = "Pending" THEN "Cancelled" ELSE status[o]]
+                             ELSE status
+               /\ events' = events \cup {ev}
                /\ pay' = [pay EXCEPT ![p] = IF seen[c] = "COMPLETE" THEN "Succeeded" ELSE "Failed"]
-     /\ UNCHANGED <<status, stock, held, sold, nPay, gw, seen, idx>>
+     /\ UNCHANGED <<stock, held, sold, nPay, gw, seen, soldOut>>
 
 \* Nothing in flight: the flow may rest here.
 Done ==
@@ -178,7 +178,7 @@ Next ==
   \/ \E c \in Callbacks : CbRead(c)
   \/ \E c \in Callbacks : CbCheck(c)
   \/ \E c \in Callbacks : CbConfirmStart(c)
-  \/ \E c \in Callbacks : CbConfirmOne(c)
+  \/ \E c \in Callbacks : CbConfirm(c)
   \/ \E c \in Callbacks : CbMark(c)
   \/ Done
 
