@@ -227,3 +227,29 @@ test("a database error while confirming leaves the payment open and every order 
   assert.deepEqual(orderStatuses(db), ["Confirmed", "Confirmed"]);
   assert.deepEqual(db.state.stock, { p1: 4, p2: 4 });
 });
+
+test("stock that ran out before payment cancels the whole group, takes no stock and keeps the payment Succeeded", async () => {
+  const db = createFakeShop({ p1: 5, p2: 0 });
+
+  const result = await settle(db);
+
+  assert.equal(result.payment.status, "Succeeded");
+  assert.equal(db.state.payment.status, "Succeeded");
+  assert.deepEqual(orderStatuses(db), ["Cancelled", "Cancelled"]);
+  assert.deepEqual(db.state.stock, { p1: 5, p2: 0 });
+  assert.equal(db.state.events.length, 1);
+  assert.equal(db.state.events[0].payload.soldOut, true);
+
+  assert.equal((await settle(db)).alreadyProcessed, true);
+  assert.equal(db.state.events.length, 1);
+});
+
+test("confirmOrderCore leaves a sold-out order Pending when no payment asked for it", async () => {
+  const db = createFakeShop({ p1: 0 });
+
+  const { confirmedOrders, errors } = await confirmOrderCore("o1", db);
+
+  assert.equal(confirmedOrders.length, 0);
+  assert.match(errors[0], /not enough stock/i);
+  assert.deepEqual(orderStatuses(db), ["Pending"]);
+});

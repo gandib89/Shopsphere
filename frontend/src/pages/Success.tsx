@@ -22,6 +22,7 @@ interface OrderDetails {
   variants?: { storage?: string; color?: string; ram?: string };
   color?: string;
   payments?: PaymentRecord[];
+  soldOut?: boolean;
 }
 
 type ResultFrameProps = {
@@ -101,6 +102,11 @@ export default function Success() {
     <NavBar />
     {loading ? <main className="min-h-[calc(100dvh-5rem)] bg-paper"><LoadingState description="Verifying payment with ShopSphere…" /></main>
       : error ? <main className="min-h-[calc(100dvh-5rem)] bg-paper"><ErrorState title="We could not verify this payment" description={error} action={<Button onClick={() => void loadOrder()}><RefreshCw className="h-4 w-4" aria-hidden="true" />Try again</Button>} /></main>
+      : order?.soldOut ? <ResultFrame icon={<AlertTriangle className="h-9 w-9 text-brass" />} title="Payment received, but an item sold out" description={order.status === 'Refund Released'
+          ? 'It sold out before your payment arrived, so nothing from this checkout will be shipped. The refund has been recorded.'
+          : 'It sold out before your payment arrived, so nothing from this checkout will be shipped. A refund is due to you.'}>
+          <Link className="inline-flex min-h-11 items-center justify-center rounded-[var(--radius-control)] border border-ink px-4 text-sm font-semibold text-ink hover:bg-ink hover:text-white" to={`/order/${order._id}`}>View order</Link>
+        </ResultFrame>
       : verified && order ? <ResultFrame icon={<CheckCircle2 className="h-9 w-9 text-moss" />} title="Order Successful!" description="eSewa verified your payment and your order is confirmed.">
           <dl className="grid gap-3 border border-hairline bg-paper p-5 text-left text-sm sm:grid-cols-2">
             <div><dt className="text-ink-muted">Order</dt><dd className="mt-1 font-mono font-semibold text-ink">#{order._id.slice(-8)}</dd></div>

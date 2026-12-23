@@ -178,18 +178,26 @@ export const processEsewaEvent = async (
   // Do not publish a Succeeded payment until the order/stock transaction has committed.
   // If confirmation fails, the payment stays Initiated so a later verified callback can
   // retry instead of leaving a permanently paid-but-pending order.
-  if (newStatus === "Succeeded") {
-    await confirmOrder(payment.orderId);
-  }
+  const confirmation = newStatus === "Succeeded" ? await confirmOrder(payment.orderId) : null;
 
   try {
     await client.$transaction(async (tx) => {
+      // Money taken but nothing to ship: cancel in the same transaction that records the
+      // payment, which is where the admin's refund flow starts. No stock was taken.
+      let soldOut = false;
+      if (confirmation?.soldOutOrderIds) {
+        const cancelled = await tx.order.updateMany({
+          where: { id: { in: confirmation.soldOutOrderIds }, status: "Pending" },
+          data: { status: "Cancelled", cancelledAt: new Date() },
+        });
+        soldOut = cancelled.count > 0;
+      }
       await tx.paymentEvent.create({
         data: {
           id: generateId(),
           aggregateId: payment.orderId,
           eventType: newStatus === "Succeeded" ? "charge_succeeded" : "charge_failed",
-          payload: { transactionUuid, source: source || "callback", gatewayResponse: statusResult },
+          payload: { transactionUuid, source: source || "callback", gatewayResponse: statusResult, soldOut },
           gatewayEventId,
         },
       });

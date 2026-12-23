@@ -428,7 +428,14 @@ export const getOrderDetails = async (req, res) => {
       return res.status(403).json({ message: "Not authorized to view this order" });
     }
 
-    res.status(200).json(withNestedOrderShape(order));
+    // A paid order cancelled because stock ran out: the result page says a refund is due.
+    const soldOut = ["Cancelled", "Refund Released"].includes(order.status) && Boolean(
+      await prisma.paymentEvent.findFirst({
+        where: { aggregateId: order.id, eventType: "charge_succeeded", payload: { path: ["soldOut"], equals: true } },
+      })
+    );
+
+    res.status(200).json({ ...withNestedOrderShape(order), soldOut });
   } catch (error) {
     console.error("Error fetching order details:", error);
     res.status(500).json({ message: "Server error while fetching order details" });
@@ -1446,7 +1453,9 @@ export const sendOrderConfirmationEmail = async (req, res) => {
 // user-facing route below (after an auth + payment check) and from the eSewa webhook once a
 // PaymentEvent has verified the charge actually succeeded.
 // If order has orderGroupId, confirms all orders in the group. Returns alreadyConfirmed:true
-// as a no-op if the order isn't Pending anymore (safe to call more than once).
+// as a no-op if the order isn't Pending anymore (safe to call more than once). All or nothing:
+// if any item is short of stock, no order changes and soldOutOrderIds lists the group, because
+// one payment covers the group and can only be refunded in full.
 export const confirmOrderCore = async (orderId, client = prisma) => {
   const primaryOrder = await client.order.findUnique({ where: { id: orderId }, include: { product: true } });
   if (!primaryOrder) {
@@ -1469,9 +1478,10 @@ export const confirmOrderCore = async (orderId, client = prisma) => {
     const confirmedOrders = [];
     const errors = [];
 
-    // One transaction for the whole group: a database error rolls every order back to Pending
-    // and reaches the caller, so the same verified payment can settle it later. Orders are
-    // taken in product order so two groups sharing products cannot deadlock.
+    // One transaction for the whole group: any failure rolls every order back to Pending. A
+    // database error reaches the caller, so the same verified payment can settle it later.
+    // Orders are taken in product order so two groups sharing products cannot deadlock.
+    let soldOut;
     const settled = await client.$transaction(async (tx) => {
       const rows = [];
       for (const order of [...ordersToConfirm].sort((a, b) => a.productId.localeCompare(b.productId))) {
@@ -1488,8 +1498,8 @@ export const confirmOrderCore = async (orderId, client = prisma) => {
 
         const updatedProduct = await adjustStock(order.product.id, quantity, variantColor, variantStorage, -1, tx);
         if (!updatedProduct) {
-          errors.push(`Product not found for order ${id}`);
-          continue;
+          soldOut = new Error(`Not enough stock for ${order.product.name}`);
+          throw soldOut;
         }
 
         const updatedOrder = await tx.order.update({
@@ -1501,7 +1511,16 @@ export const confirmOrderCore = async (orderId, client = prisma) => {
         rows.push({ updatedOrder, updatedProduct });
       }
       return rows;
-    }, { timeout: 30_000 });
+    }, { timeout: 30_000 }).catch((error) => {
+      if (error !== soldOut) throw error;
+      return null;
+    });
+    if (!settled) {
+      return {
+        primaryOrder, confirmedOrders, errors: [soldOut.message], alreadyConfirmed: false,
+        soldOutOrderIds: ordersToConfirm.map((order) => order.id),
+      };
+    }
 
     for (const { updatedOrder, updatedProduct } of settled) {
         console.log(`✅ Stock deducted: ${updatedOrder.quantity} units for order ${updatedOrder.id}`);

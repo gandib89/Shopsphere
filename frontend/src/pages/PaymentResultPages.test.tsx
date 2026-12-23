@@ -18,7 +18,7 @@ const renderPaymentRoute = (element: ReactElement, path: string, pattern: string
   </MemoryRouter>,
 );
 
-const orderResponse = (paymentStatus: 'Initiated' | 'Succeeded' | 'Failed', orderStatus = 'Pending') =>
+const orderResponse = (paymentStatus: 'Initiated' | 'Succeeded' | 'Failed', orderStatus = 'Pending', soldOut = false) =>
   new Response(JSON.stringify({
     _id: 'order-1',
     status: orderStatus,
@@ -30,6 +30,7 @@ const orderResponse = (paymentStatus: 'Initiated' | 'Succeeded' | 'Failed', orde
     deliveryDate: '2026-09-12T00:00:00.000Z',
     product: { _id: 'product-1', name: 'iPhone 15', price: 125000 },
     payments: [{ id: 'payment-1', status: paymentStatus }],
+    soldOut,
   }), { status: 200, headers: { 'Content-Type': 'application/json' } });
 
 describe('payment result pages', () => {
@@ -92,5 +93,30 @@ describe('payment result pages', () => {
     renderPaymentRoute(<Success />, '/success/order-1', '/success/:orderId');
 
     expect(await screen.findByRole('heading', { name: /order successful/i })).toBeInTheDocument();
+  });
+
+  it('says a refund is due, not success, when a paid item sold out', async () => {
+    vi.mocked(authFetch).mockResolvedValue(orderResponse('Succeeded', 'Cancelled', true));
+    renderPaymentRoute(<Success />, '/success/order-1', '/success/:orderId');
+
+    expect(await screen.findByRole('heading', { name: /payment received, but an item sold out/i })).toBeInTheDocument();
+    expect(screen.getByText(/a refund is due/i)).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /order successful/i })).not.toBeInTheDocument();
+  });
+
+  it('does not show a refunded sold-out order as successful, from either result address', async () => {
+    // Both pages load the order, and a Response body can only be read once.
+    vi.mocked(authFetch).mockImplementation(async () => orderResponse('Succeeded', 'Refund Released', true));
+    render(
+      <MemoryRouter initialEntries={['/failure/order-1']}>
+        <Routes>
+          <Route path="/failure/:orderId" element={<Failure />} />
+          <Route path="/success/:orderId" element={<Success />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByRole('heading', { name: /payment received, but an item sold out/i })).toBeInTheDocument();
+    expect(screen.getByText(/refund has been recorded/i)).toBeInTheDocument();
   });
 });
